@@ -95,11 +95,12 @@ BOOL IME::IsIMEMessage(UINT uMsg) {
   return FALSE;
 }
 
-std::shared_ptr<IME> IME::GetInstance(HIMC hIMC) {
+std::shared_ptr<IME> IME::GetInstance(HIMC hIMC, bool create) {
   if (!s_instances.is_valid()) {
     return std::shared_ptr<IME>();
   }
   std::lock_guard<std::mutex> lock(s_instances.get_mutex());
+  if (!hIMC || (!create && !s_instances.count(hIMC))) return {};
   std::shared_ptr<IME>& p = s_instances[hIMC];
   if (!p) {
     p.reset(new IME(hIMC));
@@ -107,13 +108,19 @@ std::shared_ptr<IME> IME::GetInstance(HIMC hIMC) {
   return p;
 }
 
-void IME::Cleanup() {
-  std::for_each(s_instances.begin(), s_instances.end(),
-                [](std::pair<const HIMC, std::shared_ptr<IME>>& pair) {
-                  pair.second->OnIMESelect(FALSE);
-                });
+void IME::ForgetInstance(HIMC hIMC) {
   std::lock_guard<std::mutex> lock(s_instances.get_mutex());
-  s_instances.clear();
+  s_instances.erase(hIMC);
+}
+
+void IME::Cleanup() {
+  std::map<HIMC, std::shared_ptr<IME>> instances;
+  {
+    std::lock_guard<std::mutex> lock(s_instances.get_mutex());
+    s_instances.swap(instances);
+  }
+  for (const auto& entry : instances)
+    entry.second->_ShutdownEngine();
 }
 
 LRESULT IME::OnIMESelect(BOOL fSelect) {
@@ -125,25 +132,30 @@ LRESULT IME::OnIMESelect(BOOL fSelect) {
   }
 }
 
+static bool has_foreground_keyboard_focus() {
+  GUITHREADINFO gui = {sizeof(gui)};
+  return GetGUIThreadInfo(0, &gui) && gui.hwndFocus &&
+         GetWindowThreadProcessId(gui.hwndFocus, nullptr) == GetCurrentThreadId();
+}
+
 LRESULT IME::OnIMEFocus(BOOL fFocus) {
+  if (!fFocus) {
+    if (_engineReady) ClassicABC::SetFocused(false);
+    return 0;
+  }
   LPINPUTCONTEXT lpIMC = ImmLockIMC(m_hIMC);
   if (!lpIMC) {
     return 0;
   }
-  if (fFocus) {
-    if (!(lpIMC->fdwInit & INIT_COMPFORM)) {
-      lpIMC->cfCompForm.dwStyle = CFS_DEFAULT;
-      GetCursorPos(&lpIMC->cfCompForm.ptCurrentPos);
-      ScreenToClient(lpIMC->hWnd, &lpIMC->cfCompForm.ptCurrentPos);
-      lpIMC->fdwInit |= INIT_COMPFORM;
-    }
-    if (_engineReady)
-      ClassicABC::SetFocused(true);
-  } else {
-    if (_engineReady)
-      ClassicABC::SetFocused(false);
+  if (!(lpIMC->fdwInit & INIT_COMPFORM)) {
+    lpIMC->cfCompForm.dwStyle = CFS_DEFAULT;
+    GetCursorPos(&lpIMC->cfCompForm.ptCurrentPos);
+    ScreenToClient(lpIMC->hWnd, &lpIMC->cfCompForm.ptCurrentPos);
+    lpIMC->fdwInit |= INIT_COMPFORM;
   }
   ImmUnlockIMC(m_hIMC);
+  if (_engineReady && has_foreground_keyboard_focus())
+    ClassicABC::SetFocused(true);
 
   return 0;
 }
@@ -170,12 +182,13 @@ BOOL IME::ProcessKeyEvent(UINT vKey,
   if (!_engineReady)
     return FALSE;
 
-  if (ClassicABC::TestKeyDown(vKey)) {
-    ClassicABC::SetFocused(true);
-    ClassicABC::OnKeyDown(vKey);
-    return TRUE;
-  }
-  return FALSE;
+  if (kinfo.isKeyUp)
+    return ClassicABC::OnKeyUp(vKey);
+  // IMM can deliver the first key before the context's focus notification.
+  if (!ClassicABC::IsActive()) ClassicABC::SetFocused(true);
+  if (!ClassicABC::TestKeyDown(vKey))
+    return FALSE;
+  return ClassicABC::OnKeyDown(vKey);
 }
 
 void IME::_InitEngine() {
@@ -208,15 +221,13 @@ void IME::_InitEngine() {
   }
 
   std::wstring dataPath = _dllDir + L"\\data";
-  if (GetFileAttributesW((dataPath + L"\\pinyin_map.txt").c_str()) == INVALID_FILE_ATTRIBUTES) {
-    MessageBoxW(NULL, (L"找不到词库文件！\n请将 data 目录放在 DLL 同级目录或 %ProgramData%\\ClassicABC\\data 下。\n\nDLL 目录: " + _dllDir).c_str(),
+  if (!ClassicABC::ConfigureDataDir(dataPath)) {
+    MessageBoxW(NULL, (L"无法读取拼音映射、单字词频或用户词库。\n词库目录: " + dataPath).c_str(),
                 L"经典ABC - 错误", MB_OK | MB_ICONERROR);
     return;
   }
 
-  ClassicABC::SetDataDir(dataPath.c_str());
   ClassicABC::Initialize(s_hModule);
-  ClassicABC::SetActive(true);
 
   if (ClassicABC::LoadBuiltinSkin(ClassicABC::BuiltinSkinId::Candidate, _skin))
     ClassicABC::SetSkin(&_skin);
@@ -236,6 +247,7 @@ void IME::_InitEngine() {
   ClassicABC::SetSignEnIcon((_dllDir + L"\\res\\sign_en.png").c_str());
 
   _engineReady = true;
+  if (has_foreground_keyboard_focus()) ClassicABC::SetFocused(true);
 }
 
 void IME::_ShutdownEngine() {
@@ -293,8 +305,8 @@ HRESULT IME::_Finalize() {
       ImmDestroyIMCC(lpIMC->hCompStr);
       lpIMC->hCompStr = NULL;
     }
+    ImmUnlockIMC(m_hIMC);
   }
-  ImmUnlockIMC(m_hIMC);
 
   return S_OK;
 }

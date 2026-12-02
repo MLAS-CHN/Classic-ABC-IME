@@ -14,6 +14,12 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <condition_variable>
+#include <map>
+#include <memory>
+#include <limits>
+#include <utility>
+#include <cstring>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -29,6 +35,7 @@ static long long now_ms() {
         .count();
 }
 
+static std::mutex g_dir_mutex;
 static std::string g_data_dir = "";
 
 static std::string join_path(const std::string& dir, const std::string& file) {
@@ -43,7 +50,7 @@ static std::string join_path(const std::string& dir, const std::string& file) {
 }
 
 static bool file_exists(const std::string& file_path) {
-    std::ifstream f(file_path);
+    std::ifstream f(std::filesystem::u8path(file_path));
     return f.is_open();
 }
 
@@ -88,37 +95,20 @@ static void ensure_data_dir_resolved() {
 bool set_pinyin_data_dir(const std::string& dir) {
     if (dir.empty()) return false;
     if (!data_dir_valid(dir)) return false;
+    std::lock_guard<std::mutex> lock(g_dir_mutex);
     g_data_dir = dir;
     return true;
 }
 
 std::string get_pinyin_data_dir() {
+    std::lock_guard<std::mutex> lock(g_dir_mutex);
     ensure_data_dir_resolved();
     return g_data_dir;
 }
 
-std::string get_pinyin_map_file_path() {
-    ensure_data_dir_resolved();
-    return join_path(g_data_dir, "pinyin_map.txt");
-}
-
-std::string get_user_dict_file_path() {
-    ensure_data_dir_resolved();
-    return join_path(g_data_dir, "user_dict.txt");
-}
-
-std::string get_char_freq_file_path() {
-    ensure_data_dir_resolved();
-    return join_path(g_data_dir, "char_freq.txt");
-}
-
-static bool is_all_digits(const std::string& s) {
-    if (s.empty()) return false;
-    for (unsigned char c : s) {
-        if (!std::isdigit(c)) return false;
-    }
-    return true;
-}
+std::string get_pinyin_map_file_path() { return join_path(get_pinyin_data_dir(), "pinyin_map.txt"); }
+std::string get_user_dict_file_path() { return join_path(get_pinyin_data_dir(), "user_dict.txt"); }
+std::string get_char_freq_file_path() { return join_path(get_pinyin_data_dir(), "char_freq.txt"); }
 
 static void build_index_from_lines(const std::vector<std::string>& lines,
                                    std::vector<PinyinIndexItem>& index) {
@@ -151,120 +141,185 @@ static void build_index_from_lines(const std::vector<std::string>& lines,
     }
 }
 
-static void persist_lines_to_file(const std::string& file_path, const std::vector<std::string>& lines) {
-    long long t0 = now_ms();
-    std::string tmp_path = file_path + ".tmp";
-    std::ofstream file(tmp_path, std::ios::trunc);
-    if (!file.is_open()) {
-        std::cerr << "Failed to open file for writing: " << tmp_path << '\n';
-        return;
-    }
-    for (const auto& line : lines) {
-        file << line << "\n";
-    }
-    file.close();
-    std::error_code ec;
-    std::filesystem::rename(tmp_path, file_path, ec);
-    if (ec) {
-        // 不要抛出（后台 detached 线程里的异常会终止宿主进程），清理 tmp 防止泄漏。
-        std::error_code rm_ec;
-        std::filesystem::remove(tmp_path, rm_ec);
-        write_log("FileIO: persist rename " + tmp_path + " -> " + file_path + " failed: " + ec.message() +
-                      (rm_ec ? ", tmp cleanup failed: " + rm_ec.message() : ", tmp removed"),
-                  LOG_WARN);
-        return;
-    }
-    write_log("FileIO: persist " + file_path + " (" + std::to_string(lines.size()) + " lines) took " +
-                  std::to_string(now_ms() - t0) + " ms",
-              LOG_INFO);
+// Edits refer to a word, never to a line number in another process's snapshot.
+struct DictionaryEdit {
+    std::string key;
+    std::string line;  // empty for deletion
+};
+using EditBatch = std::map<std::string, std::vector<DictionaryEdit>>;
+static void queue_edit(const std::string& path, const std::string& line, bool erase = false);
+
+static std::recursive_mutex g_lines_mutex;
+static std::atomic<uint64_t> g_generation{0};
+std::unique_lock<std::recursive_mutex> lock_pinyin_data() {
+    return std::unique_lock<std::recursive_mutex>(g_lines_mutex);
 }
 
-// ---- deferred write support ----
-// Cross-process visibility requires the dict to hit disk promptly, but a full
-// 64MB rewrite must not block the UI thread. We mark dirty on every change and
-// schedule a debounced background flush (~400ms after the last change).
-static std::mutex g_lines_mutex;  // guards g_user_dict_lines / g_char_freq_lines
-static std::atomic<bool> g_user_dict_dirty{false};
-static std::atomic<bool> g_char_freq_dirty{false};
-static std::atomic<bool> g_flush_thread_running{false};
-
-// 后台写盘串行化：多线程同时 persist 会竞争同一 .tmp 文件。
-static std::mutex g_persist_mutex;
-static std::atomic<int> g_pending_persists{0};
-
-// 等待所有后台写盘完成（Shutdown 时调用，防止退出时词库未落盘）。
-void wait_pending_persists() {
-    for (int i = 0; i < 500 && g_pending_persists.load() > 0; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+static bool read_lines(const std::string& path, std::vector<std::string>& lines, uint64_t gen) {
+    std::ifstream file(std::filesystem::u8path(path));
+    if (!file) return false;
+    std::string line;
+    while (std::getline(file, line)) {
+        if ((lines.size() % 4096) == 0 && gen != g_generation) return false;
+        if (!line.empty()) lines.push_back(line);
     }
+    return file.eof() && !file.bad();
 }
 
-void mark_dict_dirty(DictTargetFile target_file) {
-    if (target_file == DictTargetFile::UserDict) g_user_dict_dirty = true;
-    else g_char_freq_dirty = true;
-
-    bool expected = false;
-    if (g_flush_thread_running.compare_exchange_strong(expected, true)) {
-        std::thread([]() {
-            std::this_thread::sleep_for(std::chrono::milliseconds(400));
-            flush_dirty_dicts();
-            // Flush again if changes arrived while we were writing; this
-            // closes the window where a dirty flag set just before the thread
-            // exits would otherwise be deferred until the next event.
-            flush_dirty_dicts();
-            g_flush_thread_running = false;
-        }).detach();
-    }
+struct WordStats {
+    long long timestamp = 0;
+    int count = 1;
+};
+static WordStats read_stats(const std::string& line) {
+    std::istringstream input(line);
+    std::string pinyin, word;
+    WordStats stats;
+    input >> pinyin >> word;
+    if (!(input >> stats.timestamp)) stats.timestamp = 0;
+    if (!(input >> stats.count)) stats.count = 1;
+    return stats;
 }
 
-void flush_dirty_dicts() {
-    bool need_user = g_user_dict_dirty.exchange(false);
-    bool need_char = g_char_freq_dirty.exchange(false);
-    if (!need_user && !need_char) return;
+static int increment_count(int count) {
+    return count < (std::numeric_limits<int>::max)() ? count + 1 : count;
+}
 
-    // 快照拷贝在调用线程（UI/失焦）完成，写盘在后台线程执行，不阻塞 UI。
-    std::vector<std::string> user_snap, char_snap;
-    if (need_user) {
-        std::lock_guard<std::mutex> lock(g_lines_mutex);
-        user_snap = g_user_dict_lines;
-    }
-    if (need_char) {
-        std::lock_guard<std::mutex> lock(g_lines_mutex);
-        char_snap = g_char_freq_lines;
-    }
-    ++g_pending_persists;
-    std::thread([user_snap = std::move(user_snap), char_snap = std::move(char_snap)]() {
-        {
-            std::lock_guard<std::mutex> lock(g_persist_mutex);
-            if (!user_snap.empty()) persist_lines_to_file(get_user_dict_file_path(), user_snap);
-            if (!char_snap.empty()) persist_lines_to_file(get_char_freq_file_path(), char_snap);
+static bool matches_word(const std::string& row, const std::string& key) {
+    return row.compare(0, key.size(), key) == 0 && (row.size() == key.size() || row[key.size()] == ' ');
+}
+
+static std::string updated_row(const std::string& row, const DictionaryEdit& edit) {
+    if (row.empty() || edit.line.empty()) return edit.line;
+    auto current = read_stats(row);
+    auto update = read_stats(edit.line);
+    return edit.key + " " + std::to_string(std::max(current.timestamp, update.timestamp)) +
+           " " + std::to_string(increment_count(current.count));
+}
+
+// Used only to overlay edits which could not be saved onto a newly loaded cache.
+static void apply_edits(std::vector<std::string>& lines, const std::vector<DictionaryEdit>& edits) {
+    for (const auto& edit : edits) {
+        auto it = std::lower_bound(lines.begin(), lines.end(), edit.key);
+        if (it != lines.end() && matches_word(*it, edit.key)) {
+            if (edit.line.empty()) lines.erase(it);
+            else *it = updated_row(*it, edit);
+        } else if (!edit.line.empty()) {
+            lines.insert(it, edit.line);
         }
-        --g_pending_persists;
-    }).detach();
+    }
 }
 
-static void build_user_dict_cache() {
-    long long t0 = now_ms();
-    // 内存缓存已全部移除：匹配用 mmap 的 parts 硬盘缓存，
-    // findSourceLineNumber 用二分。此函数构建 parts 缓存。
-    build_parts_cache();
-    write_log("FileIO: build_user_dict_cache (" + std::to_string(g_user_dict_lines.size()) + " lines) took " +
-                  std::to_string(now_ms() - t0) + " ms",
-              LOG_INFO);
+// The base files can be installed read-only. Keep one compact override per
+// touched key. A bare key is a tombstone. Use the directory identity so that
+// host bitness, aliases and current directories do not fork learning histories.
+static std::filesystem::path learned_file(const std::string& base) {
+    auto file = std::filesystem::u8path(base);
+    auto parent = std::filesystem::absolute(file).parent_path();
+    HANDLE dir = CreateFileW(parent.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE |
+        FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    BY_HANDLE_FILE_INFORMATION id{};
+    if (dir == INVALID_HANDLE_VALUE) throw std::runtime_error("dictionary directory unavailable");
+    BOOL ok = GetFileInformationByHandle(dir, &id);
+    CloseHandle(dir);
+    DWORD size = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+    std::wstring root(size, L'\0');
+    DWORD length = size ? GetEnvironmentVariableW(L"LOCALAPPDATA", root.data(), size) : 0;
+    if (!ok || !length || length >= size) throw std::runtime_error("learning directory unavailable");
+    root.resize(length);
+    std::ostringstream key;
+    key << std::hex << id.dwVolumeSerialNumber << '-' << id.nFileIndexHigh << '-' << id.nFileIndexLow;
+    return std::filesystem::path(root) / L"ClassicABC" / L"learning" / key.str() / file.filename();
 }
+using Overrides = std::map<std::string, std::string>;
+static bool read_overrides(const std::filesystem::path& path, Overrides& rows) {
+    std::ifstream in(path);
+    if (!in) return !std::filesystem::exists(path);
+    std::string row;
+    while (std::getline(in, row)) {
+        auto first = row.find(' ');
+        if (first == std::string::npos || first == 0 || first + 1 == row.size()) return false;
+        auto end = row.find(' ', first + 1);
+        rows[row.substr(0, end)] = end == std::string::npos ? std::string{} : row;
+    }
+    return in.eof() && !in.bad();
+}
+static bool overlay_learned(const std::string& base, std::vector<std::string>& rows, uint64_t* layout = nullptr) {
+    Overrides learned;
+    try {
+        auto path = learned_file(base);
+        std::error_code ignored;
+        std::filesystem::create_directories(path.parent_path(), ignored);
+        if (!read_overrides(path, learned)) throw std::runtime_error("invalid learning file");
+    } catch (const std::exception& e) {
+        write_log(std::string("FileIO: using base dictionary: ") + e.what(), LOG_WARN);
+        return false;
+    }
+    std::vector<std::string> additions;
+    std::vector<size_t> removals;
+    for (auto& entry : learned) {
+        auto it = std::lower_bound(rows.begin(), rows.end(), entry.first);
+        bool exists = it != rows.end() && matches_word(*it, entry.first);
+        bool removed = entry.second.empty();
+        if (exists && !removed) {
+            *it = std::move(entry.second);
+            continue;
+        }
+        if (!exists && removed) continue;
+        if (removed) removals.push_back(size_t(it - rows.begin()));
+        else additions.push_back(std::move(entry.second));
+        // Only changes to row membership invalidate the mapped syllable offsets.
+        if (layout) {
+            for (unsigned char ch : entry.first) *layout = (*layout ^ ch) * 1099511628211ULL;
+            *layout = (*layout ^ (removed ? 0u : 1u)) * 1099511628211ULL;
+        }
+    }
+    if (additions.empty() && removals.empty()) return true;
+    for (auto index : removals) rows[index].clear();
+    rows.erase(std::remove(rows.begin(), rows.end(), std::string{}), rows.end());
+    auto original = rows.size();
+    rows.insert(rows.end(), std::make_move_iterator(additions.begin()), std::make_move_iterator(additions.end()));
+    std::inplace_merge(rows.begin(), rows.begin() + original, rows.end());
+    return true;
+}
+static bool merge_edits_on_disk(const std::string& base, const std::vector<DictionaryEdit>& edits) {
+    auto target = learned_file(base);
+    std::filesystem::create_directories(target.parent_path());
+    auto path = target.u8string();
+    // Lock a stable sidecar: replacing the dictionary changes its file identity.
+    auto lock_path = std::filesystem::u8path(path + ".lock");
+    HANDLE handle = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    struct CloseFile { HANDLE handle; ~CloseFile() { CloseHandle(handle); } } close{handle};
+    OVERLAPPED region{};
+    if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &region)) return false;
 
-// 前向声明：async 线程用局部快照版本。
-static void build_parts_cache(const std::vector<std::string>& lines);
-static void build_char_freq_cache(const std::vector<std::string>& lines);
-
-static void build_user_dict_cache(const std::vector<std::string>& lines) {
-    long long t0 = now_ms();
-    // 内存缓存已全部移除：匹配用 mmap 的 parts 硬盘缓存，
-    // findSourceLineNumber 用二分。此函数构建 parts 缓存。
-    build_parts_cache(lines);
-    write_log("FileIO: build_user_dict_cache (" + std::to_string(lines.size()) + " lines) took " +
-                  std::to_string(now_ms() - t0) + " ms",
-              LOG_INFO);
+    Overrides rows;
+    if (!read_overrides(target, rows)) return false;
+    for (const auto& edit : edits) {
+        auto& value = rows[edit.key];
+        value = updated_row(value, edit);
+    }
+    auto tmp = std::filesystem::u8path(path + ".merge.tmp");
+    std::ofstream output(tmp, std::ios::trunc);
+    if (!output) return false;
+    for (const auto& entry : rows) output << (entry.second.empty() ? entry.first : entry.second) << '\n';
+    output.close();
+    bool complete = bool(output);
+    std::error_code ec;
+    if (complete) {
+        // A concurrent reader can temporarily deny FILE_SHARE_DELETE. Reuse the
+        // completed temporary file while still holding the interprocess lock.
+        for (int attempt = 0; ; ++attempt) {
+            std::filesystem::rename(tmp, target, ec);
+            if (!ec) return true;
+            if (attempt == 4 || (ec.value() != ERROR_SHARING_VIOLATION &&
+                                 ec.value() != ERROR_LOCK_VIOLATION)) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25 << attempt));
+        }
+    }
+    if (std::filesystem::is_regular_file(tmp, ec)) std::filesystem::remove(tmp, ec);
+    return false;
 }
 
 // ---- 词库 parts 硬盘缓存（mmap）----
@@ -279,24 +334,23 @@ static void build_user_dict_cache(const std::vector<std::string>& lines) {
 // （表现为输入 dyx 匹配出超长词）。指纹一致才允许复用。
 static const uint32_t kPartsMagic = 0x50415944;  // "PYAD"
 
+// The mapping and dictionary rows share g_lines_mutex.
 static HANDLE g_parts_file = INVALID_HANDLE_VALUE;
 static HANDLE g_parts_mapping = nullptr;
 static const uint8_t* g_parts_base = nullptr;
 static uint32_t g_parts_line_count = 0;
 
-// parts cache（mmap 句柄/映射）专用锁：build/invalidate/release 互斥。
-static std::mutex g_parts_mutex;
-
-std::string get_parts_cache_path() {
-    return join_path(join_path(get_pinyin_data_dir(), "cache"), "user_dict_parts.bin");
+static std::string get_parts_cache_path() {
+    return (learned_file(get_user_dict_file_path()).parent_path() / "cache" / "user_dict_parts.bin").u8string();
 }
 
 // 词库文件指纹：修改时间 + 文件大小（64 位）。失败返回 false。
 static bool user_dict_file_fingerprint(uint64_t& mtime, uint64_t& size) {
     std::error_code ec;
-    auto ft = std::filesystem::last_write_time(get_user_dict_file_path(), ec);
+    auto path = std::filesystem::u8path(get_user_dict_file_path());
+    auto ft = std::filesystem::last_write_time(path, ec);
     if (ec) return false;
-    uint64_t sz = (uint64_t)std::filesystem::file_size(get_user_dict_file_path(), ec);
+    uint64_t sz = (uint64_t)std::filesystem::file_size(path, ec);
     if (ec) return false;
     mtime = (uint64_t)ft.time_since_epoch().count();
     size = sz;
@@ -321,7 +375,7 @@ static void for_each_segment(const std::string& pinyin_csv, F&& fn) {
 // ~40MB 的 tmp；只清理 1 小时前的，避免误删其他进程正在写的新文件。
 static void cleanup_stale_parts_tmp_files(const std::string& cache_dir) {
     std::error_code ec;
-    std::filesystem::directory_iterator it(cache_dir, ec);
+    std::filesystem::directory_iterator it(std::filesystem::u8path(cache_dir), ec);
     std::filesystem::directory_iterator end;
     auto now = std::filesystem::file_time_type::clock::now();
     int removed = 0;
@@ -329,7 +383,7 @@ static void cleanup_stale_parts_tmp_files(const std::string& cache_dir) {
         const auto& entry = *it;
         std::error_code fec;
         if (entry.is_regular_file(fec)) {
-            std::string name = entry.path().filename().string();
+            std::string name = entry.path().filename().u8string();
             if (name.rfind("user_dict_parts.bin.tmp", 0) == 0) {
                 auto mt = entry.last_write_time(fec);
                 if (!fec && now - mt >= std::chrono::hours(1)) {
@@ -345,14 +399,17 @@ static void cleanup_stale_parts_tmp_files(const std::string& cache_dir) {
     }
 }
 
-// 生成 parts cache 文件（词库变化时重建）。返回文件路径。
+// 词库变化时基于加载快照生成 parts cache 文件。
 // 基于调用方提供的 lines（局部快照），避免与主线程的释放竞争。
 // 临时文件用唯一名，允许并发生成（内容相同，后完成的原子替换先完成的）。
 static std::atomic<uint64_t> g_parts_tmp_seq{0};
-static std::string generate_parts_cache_file(const std::vector<std::string>& lines) {
+static void generate_parts_cache_file(const std::vector<std::string>& lines, uint64_t src_mtime,
+                                      uint64_t src_size, uint64_t gen) {
     std::string path = get_parts_cache_path();
-    std::string cache_dir = join_path(get_pinyin_data_dir(), "cache");
-    std::filesystem::create_directories(cache_dir);
+    std::string cache_dir = std::filesystem::u8path(path).parent_path().u8string();
+    std::error_code mkdir_error;
+    std::filesystem::create_directories(std::filesystem::u8path(cache_dir), mkdir_error);
+    if (mkdir_error) return;
     cleanup_stale_parts_tmp_files(cache_dir);
 
     // 每行数据字节数 = 段数(1) + Σ(长度(1) + 内容)。
@@ -362,9 +419,6 @@ static std::string generate_parts_cache_file(const std::vector<std::string>& lin
         for_each_segment(py, [&size](const char* s, size_t n) { size += 1 + n; });
         return size;
     };
-    uint64_t exact_size = 0;
-    for (const auto& line : lines) exact_size += row_bytes(line);
-
     uint64_t header_size = 8 + 8 + 8 + (uint64_t)lines.size() * 4;
 
     // 写入临时文件。文件名带 PID：多个宿主进程各自加载本 DLL，
@@ -374,18 +428,13 @@ static std::string generate_parts_cache_file(const std::vector<std::string>& lin
 #else
     unsigned long pid = (unsigned long)getpid();
 #endif
-    std::string tmp = path + ".tmp." + std::to_string(pid) + "." + std::to_string(++g_parts_tmp_seq);
+    auto tmp = std::filesystem::u8path(path + ".tmp." + std::to_string(pid) + "." + std::to_string(++g_parts_tmp_seq));
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f.is_open()) return path;
+        if (!f.is_open()) return;
 
         uint32_t magic = kPartsMagic;
         uint32_t count = (uint32_t)lines.size();
-        uint64_t src_mtime = 0, src_size = 0;
-        if (!user_dict_file_fingerprint(src_mtime, src_size)) {
-            src_mtime = 0;
-            src_size = 0;
-        }
         f.write((const char*)&magic, 4);
         f.write((const char*)&count, 4);
         f.write((const char*)&src_mtime, 8);
@@ -394,12 +443,14 @@ static std::string generate_parts_cache_file(const std::vector<std::string>& lin
         // 先写完整 offset 表（占位），再写数据区。
         uint32_t cur_offset = (uint32_t)header_size;
         for (uint32_t i = 0; i < count; ++i) {
+            if (i % 4096 == 0 && gen != g_generation) break;
             f.write((const char*)&cur_offset, 4);
             cur_offset += (uint32_t)row_bytes(lines[i]);
         }
 
         // 写数据区。
         for (uint32_t i = 0; i < count; ++i) {
+            if (i % 4096 == 0 && gen != g_generation) break;
             const std::string& line = lines[i];
             std::string py = get_pinyin_from_line(line);
             uint8_t seg_count = 0;
@@ -412,20 +463,24 @@ static std::string generate_parts_cache_file(const std::vector<std::string>& lin
             });
         }
         f.close();
+        if (!f || gen != g_generation) {
+            std::error_code ignored;
+            std::filesystem::remove(tmp, ignored);
+            return;
+        }
     }
     std::error_code ec;
-    std::filesystem::rename(tmp, path, ec);
+    std::filesystem::rename(tmp, std::filesystem::u8path(path), ec);
     if (ec) {
         // 目标文件可能仍被旧版 DLL 映射（打开时未加 FILE_SHARE_DELETE）。
         // 失败时删除 tmp：以前忽略错误会为每次重建留下一个 40MB 文件。
         std::error_code rm_ec;
         std::filesystem::remove(tmp, rm_ec);
-        write_log("FileIO: parts cache rename " + tmp + " -> " + path + " failed: " + ec.message() +
+        write_log("FileIO: parts cache rename " + tmp.u8string() + " -> " + path + " failed: " + ec.message() +
                       (rm_ec ? ", tmp cleanup failed: " + rm_ec.message() : ", tmp removed") +
                       "; keeping existing cache",
                   LOG_WARN);
     }
-    return path;
 }
 
 // unmap 并关闭句柄（不删文件）。
@@ -447,7 +502,7 @@ static void unmap_parts_cache() {
 
 // mmap 映射 parts cache 文件；返回是否成功。
 // expect_count 来自调用方快照（async 线程传局部，同步路径传全局行数）。
-static bool map_parts_cache(uint32_t expect_count) {
+static bool map_parts_cache(uint32_t expect_count, uint64_t mtime, uint64_t bytes) {
     std::string path = get_parts_cache_path();
     int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
     if (n <= 0) return false;
@@ -484,10 +539,12 @@ static bool map_parts_cache(uint32_t expect_count) {
     }
 
     // 校验头。
-    if (size.QuadPart >= 24) {
+    if (size.QuadPart >= 24 + 4LL * expect_count) {
         uint32_t magic = *(const uint32_t*)g_parts_base;
         g_parts_line_count = *(const uint32_t*)(g_parts_base + 4);
-        if (magic != kPartsMagic || g_parts_line_count != expect_count) {
+        if (magic != kPartsMagic || g_parts_line_count != expect_count ||
+            std::memcmp(g_parts_base + 8, &mtime, sizeof(mtime)) != 0 ||
+            std::memcmp(g_parts_base + 16, &bytes, sizeof(bytes)) != 0) {
             unmap_parts_cache();
             return false;
         }
@@ -497,56 +554,17 @@ static bool map_parts_cache(uint32_t expect_count) {
     return false;
 }
 
-// 基于调用方提供的 lines 构建/校验 parts 缓存（async 线程用局部快照，
-// 避免与主线程 release_dict_memory 的 clear 竞争）。
-// 校验与文件生成（~700ms）在锁外执行，锁内只做毫秒级的 mmap 替换，
-// 这样失焦时主线程的 unmap 不会被长时间阻塞（频繁切换输入法不卡）。
-static void build_parts_cache(const std::vector<std::string>& lines) {
-    long long t0 = now_ms();
-    std::string path = get_parts_cache_path();
-
-    // 锁外：检查现有 cache 是否有效（文件存在 + 行数匹配 + 词库指纹一致）。
-    // 只比行数不够：外部修改词库（行数不变）会复用陈旧 cache，导致
-    // 拼音段与文本按行错位，匹配出与输入无关的超长词条。
-    bool need_rebuild = true;
-    {
-        std::ifstream f(path, std::ios::binary);
-        if (f.is_open()) {
-            uint32_t magic = 0, count = 0;
-            uint64_t cached_mtime = 0, cached_size = 0, cur_mtime = 0, cur_size = 0;
-            f.read((char*)&magic, 4);
-            f.read((char*)&count, 4);
-            f.read((char*)&cached_mtime, 8);
-            f.read((char*)&cached_size, 8);
-            bool fp_ok = user_dict_file_fingerprint(cur_mtime, cur_size);
-            if (magic == kPartsMagic && count == (uint32_t)lines.size() &&
-                (!fp_ok ||
-                 (cached_mtime == cur_mtime && cached_size == cur_size))) {
-                need_rebuild = false;
-            }
-        }
-    }
-    if (need_rebuild) {
-        path = generate_parts_cache_file(lines);
-    }
-
-    // 锁内：只做 mmap 替换（毫秒级），unmap 旧映射 + map 新文件。
-    std::lock_guard<std::mutex> plock(g_parts_mutex);
-    unmap_parts_cache();
-    bool ok = map_parts_cache((uint32_t)lines.size());
-    write_log("FileIO: build_parts_cache (" + std::to_string(g_parts_line_count) + " lines, mmap=" +
-                  (ok ? "OK" : "FAIL") + ") took " + std::to_string(now_ms() - t0) + " ms",
-              LOG_INFO);
-}
-
-void build_parts_cache() {
-    build_parts_cache(g_user_dict_lines);
-}
-
-void invalidate_parts_cache() {
-    std::lock_guard<std::mutex> lock(g_parts_mutex);
-    unmap_parts_cache();
-    // cache 失效后，匹配回退按需 split；下次 init_pinyin_data 重建。
+// Do the expensive disk work off the input thread. Publication validates the
+// fingerprint again on the actual mapped handle in case another process replaced it.
+static void prepare_parts_cache(const std::vector<std::string>& lines, uint64_t mtime, uint64_t bytes, uint64_t gen) {
+    std::ifstream f(std::filesystem::u8path(get_parts_cache_path()), std::ios::binary);
+    uint32_t magic = 0, count = 0;
+    uint64_t cached_mtime = 0, cached_size = 0;
+    if (f.read(reinterpret_cast<char*>(&magic), 4) && f.read(reinterpret_cast<char*>(&count), 4) &&
+        f.read(reinterpret_cast<char*>(&cached_mtime), 8) && f.read(reinterpret_cast<char*>(&cached_size), 8) &&
+        magic == kPartsMagic && count == lines.size() && cached_mtime == mtime && cached_size == bytes) return;
+    f.close();
+    generate_parts_cache_file(lines, mtime, bytes, gen);
 }
 
 const char* get_parts_cached_line(int line_index) {
@@ -574,298 +592,268 @@ const char* get_parts_cached_seg(const char* p, int seg_index, int& seg_len) {
     return (const char*)cur;
 }
 
-static void build_char_freq_cache() {
-    build_char_freq_cache(g_char_freq_lines);
-}
-
-static void build_char_freq_cache(const std::vector<std::string>& lines) {
-    long long t0 = now_ms();
-    g_char_freq_lookup.clear();
-    g_char_freq_lookup.reserve(lines.size());
-    for (int i = 0; i < (int)lines.size(); ++i) {
-        const std::string& line = lines[i];
-        std::istringstream iss(line);
-        std::string py, text, ts_str, count_str;
-        if (!(iss >> py >> text)) continue;
-        long long timestamp = 0;
-        int count = 1;
-        if (iss >> ts_str && is_all_digits(ts_str)) {
-            timestamp = std::stoll(ts_str);
-        }
-        if (iss >> count_str && is_all_digits(count_str)) {
-            count = std::stoi(count_str);
-        }
-        std::string key = py + " " + text;
-        g_char_freq_lookup[key] = {i + 1, timestamp, count};
-    }
-    write_log("FileIO: build_char_freq_cache (" + std::to_string(lines.size()) + " lines) took " +
-                  std::to_string(now_ms() - t0) + " ms",
-              LOG_INFO);
-}
-
 static void insert_line_keep_ascii_sorted(const std::string& file_path,
                                           const std::string& new_line,
                                           std::vector<std::string>& lines,
                                           std::vector<PinyinIndexItem>& index) {
     long long t0 = now_ms();
     if (new_line.empty()) return;
-    std::lock_guard<std::mutex> lock(g_lines_mutex);  // guard lines & caches vs background flush
+    auto dictionary = lock_pinyin_data();
 
-    if (lines.empty()) {
-        lines.push_back(new_line);
-        write_log("Insert line into " + file_path + " at line 1: " + new_line, LOG_INFO);
-        mark_dict_dirty(&lines == &g_user_dict_lines ? DictTargetFile::UserDict : DictTargetFile::CharFreq);
-        if (&lines == &g_user_dict_lines) invalidate_parts_cache();
-        build_index_from_lines(lines, index);
-        if (&lines == &g_char_freq_lines) {
-            std::istringstream iss(new_line);
-            std::string py, text, ts_str, count_str;
-            if (iss >> py >> text) {
-                long long timestamp = 0;
-                int count = 1;
-                if (iss >> ts_str && is_all_digits(ts_str)) timestamp = std::stoll(ts_str);
-                if (iss >> count_str && is_all_digits(count_str)) count = std::stoi(count_str);
-                g_char_freq_lookup[py + " " + text] = {1, timestamp, count};
-            }
-        }
-        write_log("FileIO: insert(empty) " + file_path + " took " + std::to_string(now_ms() - t0) + " ms", LOG_INFO);
-        return;
-    }
-
-    char first_char = new_line[0];
-    auto index_it = std::lower_bound(
-        index.begin(), index.end(), (int)first_char,
-        [](const PinyinIndexItem& item, int c) { return item.start_char < c; });
-
-    size_t insert_pos = 0;
-    if (index_it != index.end() && index_it->start_char == (int)first_char) {
-        size_t start_idx = (size_t)std::max(0, index_it->start_line - 1);
-        size_t end_exclusive = (size_t)std::max(0, index_it->end_line);
-        if (start_idx > lines.size()) start_idx = lines.size();
-        if (end_exclusive > lines.size()) end_exclusive = lines.size();
-
-        auto it = std::lower_bound(lines.begin() + (std::ptrdiff_t)start_idx,
-                                   lines.begin() + (std::ptrdiff_t)end_exclusive,
-                                   new_line);
-        insert_pos = (size_t)std::distance(lines.begin(), it);
-    } else {
-        if (index_it == index.end()) {
-            insert_pos = lines.size();
-        } else {
-            insert_pos = (size_t)std::max(0, index_it->start_line - 1);
-            if (insert_pos > lines.size()) insert_pos = lines.size();
-        }
-    }
-
-    lines.insert(lines.begin() + (std::ptrdiff_t)insert_pos, new_line);
-    write_log("Insert line into " + file_path + " at line " + std::to_string(insert_pos + 1) + ": " + new_line,
-              LOG_INFO);
-    mark_dict_dirty(&lines == &g_user_dict_lines ? DictTargetFile::UserDict : DictTargetFile::CharFreq);
-    if (&lines == &g_user_dict_lines) invalidate_parts_cache();
+    // Loaded dictionaries are sorted by their full record; keep the same
+    // order on insertion so lookup by "pinyin word" continues to work.
+    auto pos = std::lower_bound(lines.begin(), lines.end(), new_line);
+    int line_number = static_cast<int>(pos - lines.begin()) + 1;
+    lines.insert(pos, new_line);
+    queue_edit(file_path, new_line);
+    if (&lines == &g_user_dict_lines) unmap_parts_cache();
     build_index_from_lines(lines, index);
     if (&lines == &g_char_freq_lines) {
-        std::istringstream iss(new_line);
-        std::string py, text, ts_str, count_str;
-        long long timestamp = 0;
-        int count = 1;
-        if (iss >> py >> text) {
-            if (iss >> ts_str && is_all_digits(ts_str)) timestamp = std::stoll(ts_str);
-            if (iss >> count_str && is_all_digits(count_str)) count = std::stoi(count_str);
+        std::istringstream input(new_line);
+        std::string py, text;
+        if (input >> py >> text) {
+            auto stats = read_stats(new_line);
             for (auto& kv : g_char_freq_lookup)
-                if (kv.second.line_number > (int)insert_pos) ++kv.second.line_number;
-            g_char_freq_lookup[py + " " + text] = {(int)insert_pos + 1, timestamp, count};
+                if (kv.second.line_number >= line_number) ++kv.second.line_number;
+            g_char_freq_lookup[py + " " + text] = {line_number, stats.timestamp, stats.count};
         }
     }
-    write_log("FileIO: insert " + file_path + " at line " + std::to_string(insert_pos + 1) + " took " +
+    write_log("FileIO: insert " + file_path + " at line " + std::to_string(line_number) + " took " +
                   std::to_string(now_ms() - t0) + " ms",
               LOG_INFO);
 }
 
 // ---- async cache build ----
-// 代次机制：每次发起重载或释放内存都 ++g_dict_gen。
-// 后台线程持有自己的代次，写全局前校验，被作废则放弃（不写全局、不回调），
-// 从根上消除"失焦释放 vs 后台重载"的并发竞争（快速切换焦点导致的闪退）。
+enum class CacheRequest { None, Load, Release };
+
 static std::atomic<bool> g_cache_ready{false};
-static std::atomic<uint64_t> g_dict_gen{0};
-static std::atomic<uint64_t> g_loading_gen{(uint64_t)-1};  // 哨兵：初始 != g_dict_gen，保证首次必启动加载
-static std::thread g_cache_thread;
-static std::mutex g_cache_mutex;
-static DictReadyCallback g_ready_cb = nullptr;
+static std::atomic<DictReadyCallback> g_ready_cb{nullptr};
+static std::mutex g_work_mutex;
+static std::condition_variable g_work_changed;
+static CacheRequest g_request = CacheRequest::None;
+static bool g_want_loaded = false;
+static bool g_running = false;
+static unsigned g_pending_releases = 0;
+static bool g_save_requested = false;
+static bool g_flush_now = false;
+static EditBatch g_edits;
 
-void set_dict_ready_callback(DictReadyCallback cb) {
-    g_ready_cb = cb;
+struct DictionaryRows {
+    std::vector<std::string> map, words, freq;
+    std::vector<PinyinIndexItem> map_idx, word_idx, freq_idx;
+    std::unordered_map<std::string, CharFreqLookupEntry> lookup;
+};
+
+struct RetiredDictionary {
+    DictionaryRows rows;
+    HMODULE module = nullptr;
+};
+
+static void CALLBACK free_retired_dictionary(PTP_CALLBACK_INSTANCE instance, void* context) {
+    auto* retired = static_cast<RetiredDictionary*>(context);
+    FreeLibraryWhenCallbackReturns(instance, retired->module);
+    delete retired;
+    std::lock_guard<std::mutex> work(g_work_mutex);
+    --g_pending_releases;
+    g_work_changed.notify_all();
 }
 
-void init_pinyin_data() {
-    long long t0 = now_ms();
-    load_file_and_build_index(get_pinyin_map_file_path(), g_pinyin_map_lines, g_pinyin_map_index);
-    load_file_and_build_index(get_user_dict_file_path(), g_user_dict_lines, g_user_dict_index);
-    load_file_and_build_index(get_char_freq_file_path(), g_char_freq_lines, g_char_freq_index);
-    build_user_dict_cache();
-    build_char_freq_cache();
-    g_cache_ready = true;
-    write_log("FileIO: init_pinyin_data total took " + std::to_string(now_ms() - t0) + " ms", LOG_INFO);
+// Swapping with an empty set releases memory on the worker after dropping the lock.
+static bool publish_rows(DictionaryRows& rows, uint64_t gen, bool loaded,
+                         bool use_parts = false, uint64_t mtime = 0, uint64_t bytes = 0) {
+    auto dictionary = lock_pinyin_data();
+    if (gen != g_generation) return false;
+    unmap_parts_cache();
+    if (use_parts) map_parts_cache(static_cast<uint32_t>(rows.words.size()), mtime, bytes);
+    g_pinyin_map_lines.swap(rows.map);
+    g_user_dict_lines.swap(rows.words);
+    g_char_freq_lines.swap(rows.freq);
+    g_pinyin_map_index.swap(rows.map_idx);
+    g_user_dict_index.swap(rows.word_idx);
+    g_char_freq_index.swap(rows.freq_idx);
+    g_char_freq_lookup.swap(rows.lookup);
+    g_cache_ready = loaded;
+    return true;
 }
 
-void release_dict_memory() {
-    // 窗口失焦：作废在途后台线程（它们会在校验点放弃，不再触碰全局）。
-    ++g_dict_gen;
+static void update_cache(CacheRequest request, uint64_t gen, const EditBatch& unsaved) {
+    if (request != CacheRequest::Load || gen != g_generation) return;
     {
-        std::lock_guard<std::mutex> lock(g_parts_mutex);
-        unmap_parts_cache();
+        std::unique_lock<std::mutex> work(g_work_mutex);
+        g_work_changed.wait(work, [gen] { return !g_pending_releases || gen != g_generation; });
     }
-    std::lock_guard<std::mutex> lock(g_lines_mutex);
-    g_user_dict_lines.clear();
-    g_user_dict_index.clear();
-    g_pinyin_map_lines.clear();
-    g_pinyin_map_index.clear();
-    g_char_freq_lines.clear();
-    g_char_freq_lookup.clear();
-    g_cache_ready = false;
-    write_log("FileIO: release_dict_memory (dict memory freed)", LOG_INFO);
-}
-
-// 失焦异步释放：flush 快照+写盘+内存清理全部在后台线程，UI 不卡。
-// 若期间重新聚焦（代次被 init_pinyin_data_async 递增），放弃清理，交给加载线程。
-void release_dict_memory_async() {
-    uint64_t my_gen = ++g_dict_gen;  // 失焦代次
-    std::thread([my_gen]() {
-        flush_dirty_dicts();
-        if (g_dict_gen.load() != my_gen) return;  // 已重新聚焦/重载，放弃清理
-        {
-            std::lock_guard<std::mutex> lock(g_parts_mutex);
-            unmap_parts_cache();
-        }
-        std::lock_guard<std::mutex> lock(g_lines_mutex);
-        g_user_dict_lines.clear();
-        g_user_dict_index.clear();
-        g_pinyin_map_lines.clear();
-        g_pinyin_map_index.clear();
-        g_char_freq_lines.clear();
-        g_char_freq_lookup.clear();
-        g_cache_ready = false;
-        write_log("FileIO: release_dict_memory (dict memory freed)", LOG_INFO);
-    }).detach();
-}
-
-// 无锁加载（async 线程用局部快照，不直接写全局）。
-static void load_file_into(const std::string& file_path,
-                           std::vector<std::string>& lines,
-                           std::vector<PinyinIndexItem>& index) {
-    long long t0 = now_ms();
-    lines.clear();
-    index.clear();
-    std::ifstream file(file_path);
-    if (!file.is_open()) {
-        std::cerr << "Failed to open file: " << file_path << '\n';
+    if (gen != g_generation) return;
+    DictionaryRows rows;
+    auto words_path = get_user_dict_file_path();
+    auto freq_path = get_char_freq_file_path();
+    uint64_t mtime = 0, bytes = 0, end_mtime = 0, end_bytes = 0;
+    bool use_parts = user_dict_file_fingerprint(mtime, bytes);
+    if (!read_lines(get_pinyin_map_file_path(), rows.map, gen) || !read_lines(words_path, rows.words, gen) ||
+        !read_lines(freq_path, rows.freq, gen)) {
+        if (gen == g_generation) write_log("FileIO: could not read dictionaries", LOG_WARN);
         return;
     }
-    std::string line;
-    while (std::getline(file, line)) {
-        if (line.empty()) continue;
-        lines.push_back(line);
+    if (gen != g_generation) return;
+    use_parts = use_parts && user_dict_file_fingerprint(end_mtime, end_bytes) &&
+                mtime == end_mtime && bytes == end_bytes;
+    if (!std::is_sorted(rows.words.begin(), rows.words.end())) {
+        std::stable_sort(rows.words.begin(), rows.words.end());
+        use_parts = false;  // On-disk offsets refer to the original row order.
     }
-    build_index_from_lines(lines, index);
-    write_log("FileIO: load " + file_path + " (" + std::to_string(lines.size()) + " lines) took " +
-                  std::to_string(now_ms() - t0) + " ms",
-              LOG_INFO);
+    if (!overlay_learned(words_path, rows.words, &mtime)) use_parts = false;
+    auto words = unsaved.find(words_path);
+    if (words != unsaved.end()) {
+        apply_edits(rows.words, words->second);
+        use_parts = false;
+    }
+    // Early versions appended new characters after the last initial-letter block.
+    if (!std::is_sorted(rows.freq.begin(), rows.freq.end())) std::stable_sort(rows.freq.begin(), rows.freq.end());
+    overlay_learned(freq_path, rows.freq);
+    auto freq = unsaved.find(freq_path);
+    if (freq != unsaved.end()) apply_edits(rows.freq, freq->second);
+    build_index_from_lines(rows.map, rows.map_idx);
+    build_index_from_lines(rows.words, rows.word_idx);
+    build_index_from_lines(rows.freq, rows.freq_idx);
+    for (size_t i = 0; i < rows.freq.size(); ++i) {
+        std::istringstream input(rows.freq[i]);
+        std::string py, text;
+        if (!(input >> py >> text)) continue;
+        auto stats = read_stats(rows.freq[i]);
+        rows.lookup[py + " " + text] = {static_cast<int>(i + 1), stats.timestamp, stats.count};
+    }
+    if (gen != g_generation) return;
+    if (use_parts) prepare_parts_cache(rows.words, mtime, bytes, gen);
+    if (publish_rows(rows, gen, true, use_parts, mtime, bytes)) {
+        if (auto cb = g_ready_cb.load()) cb();
+    }
 }
 
-void init_pinyin_data_async() {
-    std::lock_guard<std::mutex> lock(g_cache_mutex);
-    // 同一代次的加载线程已在跑（期间无 release/新 init）：直接复用，
-    // 避免频繁切换输入法时堆积多个并发加载线程。
-    if (g_loading_gen.load() == g_dict_gen.load()) return;
-    // 新代次：作废在途的失焦释放线程（它们看到代次不匹配后放弃清理）。
-    uint64_t cur_gen = ++g_dict_gen;
+static void CALLBACK run_dictionary_work(PTP_CALLBACK_INSTANCE instance, void* module) {
+    FreeLibraryWhenCallbackReturns(instance, static_cast<HMODULE>(module));
+    std::unique_lock<std::mutex> work(g_work_mutex);
+    while (g_request != CacheRequest::None || g_save_requested) {
+        if (!g_flush_now && g_request == CacheRequest::None) {
+            g_work_changed.wait_for(work, std::chrono::milliseconds(400), [] {
+                return g_flush_now || g_request != CacheRequest::None;
+            });
+        }
+        auto request = std::exchange(g_request, CacheRequest::None);
+        uint64_t gen = g_generation;
+        g_save_requested = false;
+        g_flush_now = false;
+        EditBatch edits;
+        edits.swap(g_edits);
+        work.unlock();
+
+        // Remove each successful file before retrying: increments must be applied once.
+        for (auto it = edits.begin(); it != edits.end();) {
+            bool saved = false;
+            try {
+                saved = merge_edits_on_disk(it->first, it->second);
+            } catch (const std::exception& e) {
+                write_log(std::string("FileIO: save failed: ") + e.what(), LOG_WARN);
+            }
+            if (saved) {
+                it = edits.erase(it);
+            } else {
+                write_log("FileIO: could not save " + it->first + ", retaining pending edits", LOG_WARN);
+                ++it;
+            }
+        }
+        try {
+            update_cache(request, gen, edits);
+        } catch (const std::exception& e) {
+            write_log(std::string("FileIO: cache update failed: ") + e.what(), LOG_WARN);
+        }
+
+        work.lock();
+        for (auto& batch : edits) {
+            auto& pending = g_edits[batch.first];
+            pending.insert(pending.begin(), std::make_move_iterator(batch.second.begin()),
+                           std::make_move_iterator(batch.second.end()));
+        }
+    }
+    g_running = false;
+    g_work_changed.notify_all();
+}
+
+// Worker callbacks may outlive a focus change. Hold the DLL until the callback
+// has actually returned; ordinary deactivation also waits before destroying the UI.
+static void schedule_work_locked() {
+    g_work_changed.notify_all();
+    if (g_running) return;
+    HMODULE module = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                           reinterpret_cast<LPCWSTR>(&run_dictionary_work), &module)) {
+        g_running = TrySubmitThreadpoolCallback(run_dictionary_work, module, nullptr) != FALSE;
+        if (!g_running) FreeLibrary(module);
+    }
+    if (!g_running) write_log("FileIO: could not schedule dictionary work", LOG_WARN);
+}
+
+static void queue_edit(const std::string& path, const std::string& line, bool erase) {
+    std::istringstream input(line);
+    std::string py, text;
+    if (!(input >> py >> text)) return;
+    std::lock_guard<std::mutex> work(g_work_mutex);
+    g_edits[path].push_back({py + " " + text, erase ? std::string{} : line});
+    g_save_requested = true;
+    schedule_work_locked();
+}
+
+static void request_cache(bool load) {
+    // In the thread-pool failure path the caller frees these rows after unlocking.
+    std::unique_ptr<RetiredDictionary> retired;
+    auto dictionary = lock_pinyin_data();
+    std::lock_guard<std::mutex> work(g_work_mutex);
+    if (g_want_loaded == load && (g_running || g_cache_ready == load)) return;
+    g_want_loaded = load;
+    ++g_generation;
+    if (!load && g_cache_ready) {
+        // The writer has its own edit batch. Release the large lookup tables
+        // even if a different process holds the file lock for a long time.
+        retired = std::make_unique<RetiredDictionary>();
+        publish_rows(retired->rows, g_generation, false);
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                               reinterpret_cast<LPCWSTR>(&free_retired_dictionary), &retired->module)) {
+            if (TrySubmitThreadpoolCallback(free_retired_dictionary, retired.get(), nullptr)) {
+                retired.release();
+                ++g_pending_releases;
+            } else {
+                FreeLibrary(retired->module);
+            }
+        }
+    }
     g_cache_ready = false;
-    g_loading_gen.store(cur_gen);
-    // 全后台：load 文件 + 构建缓存都在后台线程，聚焦时主线程不卡。
-    g_cache_thread = std::thread([cur_gen]() {
-        uint64_t my_gen = cur_gen;
-
-        // 1. 局部快照加载（不碰全局，任何时刻被作废都安全退出）。
-        std::vector<std::string> map_lines, user_lines, freq_lines;
-        std::vector<PinyinIndexItem> map_idx, user_idx, freq_idx;
-        load_file_into(get_pinyin_map_file_path(), map_lines, map_idx);
-        load_file_into(get_user_dict_file_path(), user_lines, user_idx);
-        load_file_into(get_char_freq_file_path(), freq_lines, freq_idx);
-        if (g_dict_gen.load() != my_gen) return;  // 已失焦/已重载，放弃
-
-        // 2. parts 缓存（基于局部快照，内部与主线程 unmap 互斥）。
-        build_parts_cache(user_lines);
-        if (g_dict_gen.load() != my_gen) return;
-
-        // 3. char_freq 局部构建后一次性 swap。
-        std::unordered_map<std::string, CharFreqLookupEntry> lookup;
-        lookup.reserve(freq_lines.size());
-        for (int i = 0; i < (int)freq_lines.size(); ++i) {
-            const std::string& line = freq_lines[i];
-            std::istringstream iss(line);
-            std::string py, text, ts_str, count_str;
-            if (!(iss >> py >> text)) continue;
-            long long timestamp = 0;
-            int count = 1;
-            if (iss >> ts_str && is_all_digits(ts_str)) timestamp = std::stoll(ts_str);
-            if (iss >> count_str && is_all_digits(count_str)) count = std::stoi(count_str);
-            lookup[py + " " + text] = {(int)i + 1, timestamp, count};
-        }
-        if (g_dict_gen.load() != my_gen) return;
-
-        // 4. 锁内一次性提交：此后再无全局写入，主线程只在 ready=true 后读取。
-        {
-            std::lock_guard<std::mutex> glock(g_lines_mutex);
-            if (g_dict_gen.load() != my_gen) return;
-            g_pinyin_map_lines.swap(map_lines);
-            g_pinyin_map_index.swap(map_idx);
-            g_user_dict_lines.swap(user_lines);
-            g_user_dict_index.swap(user_idx);
-            g_char_freq_lines.swap(freq_lines);
-            g_char_freq_lookup.swap(lookup);
-            g_cache_ready = true;
-        }
-        write_log("FileIO: async cache build finished", LOG_INFO);
-        if (g_ready_cb) g_ready_cb();
-    });
-    g_cache_thread.detach();  // finished thread no longer holds joinable state
+    g_request = load ? CacheRequest::Load : CacheRequest::Release;
+    schedule_work_locked();
 }
 
-bool is_dict_cache_ready() {
-    return g_cache_ready.load(std::memory_order_acquire);
+void init_pinyin_data_async() { request_cache(true); }
+void release_dict_memory_async() { request_cache(false); }
+bool is_dict_cache_ready() { return g_cache_ready.load(); }
+void set_dict_ready_callback(DictReadyCallback cb) { g_ready_cb = cb; }
+
+void flush_dirty_dicts() {
+    std::lock_guard<std::mutex> work(g_work_mutex);
+    if (g_edits.empty() && !g_running) return;
+    g_save_requested = true;
+    g_flush_now = true;
+    schedule_work_locked();
 }
 
 void wait_dict_cache_ready() {
-    // The build thread is detached; poll the ready flag (used at shutdown).
-    for (int i = 0; i < 500 && !g_cache_ready.load(std::memory_order_acquire); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+    std::unique_lock<std::mutex> work(g_work_mutex);
+    g_work_changed.wait(work, [] { return !g_running && !g_pending_releases; });
 }
 
-void load_file_and_build_index(const std::string& file_path,
-                               std::vector<std::string>& lines,
-                               std::vector<PinyinIndexItem>& index) {
-    long long t0 = now_ms();
-    std::lock_guard<std::mutex> lock(g_lines_mutex);
-    lines.clear();
-    index.clear();
-
-    std::ifstream file(file_path);
-    if (!file.is_open()) {
-        std::cerr << "Failed to open file: " << file_path << '\n';
-        return;
-    }
-
-    std::string line;
-    while (std::getline(file, line)) {
-        if (line.empty()) continue;
-        lines.push_back(line);
-    }
-
-    build_index_from_lines(lines, index);
-    write_log("FileIO: load " + file_path + " (" + std::to_string(lines.size()) + " lines) took " +
-                  std::to_string(now_ms() - t0) + " ms",
-              LOG_INFO);
+void wait_pending_persists() {
+    flush_dirty_dicts();
+    wait_dict_cache_ready();
 }
+
+void init_pinyin_data() { init_pinyin_data_async(); wait_dict_cache_ready(); }
+void release_dict_memory() { release_dict_memory_async(); wait_pending_persists(); }
 
 void write_and_update_index(const std::string& file_path,
                             const std::string& content,
@@ -885,13 +873,13 @@ bool delete_user_dict_line(int line_number) {
     long long t0 = now_ms();
     if (line_number <= 0) return false;
     int idx = line_number - 1;
+    auto dictionary = lock_pinyin_data();
     if (idx < 0 || idx >= (int)g_user_dict_lines.size()) return false;
-    std::lock_guard<std::mutex> lock(g_lines_mutex);
 
     std::string removed = g_user_dict_lines[idx];
     g_user_dict_lines.erase(g_user_dict_lines.begin() + idx);
-    mark_dict_dirty(DictTargetFile::UserDict);
-    invalidate_parts_cache();
+    queue_edit(get_user_dict_file_path(), removed, true);
+    unmap_parts_cache();
     build_index_from_lines(g_user_dict_lines, g_user_dict_index);
     // UserDict 无内存查找表（findSourceLineNumber 用二分），无需增量更新。
     write_log("FileIO: delete line " + std::to_string(line_number) + " took " + std::to_string(now_ms() - t0) + " ms",
@@ -901,7 +889,7 @@ bool delete_user_dict_line(int line_number) {
 
 void update_timestamp_by_line(DictTargetFile target_file, int line_number) {
     if (line_number <= 0) return;
-    std::lock_guard<std::mutex> lock(g_lines_mutex);
+    auto dictionary = lock_pinyin_data();
     std::vector<std::string>* lines = (target_file == DictTargetFile::CharFreq) ? &g_char_freq_lines
                                                                                 : &g_user_dict_lines;
 
@@ -912,22 +900,15 @@ void update_timestamp_by_line(DictTargetFile target_file, int line_number) {
 
     const std::string& raw_line = (*lines)[idx];
     std::istringstream iss(raw_line);
-    std::string py, text, ts_str, count_str;
+    std::string py, text;
     if (!(iss >> py >> text)) return;
 
-    int count = 1;
-    if (iss >> ts_str && is_all_digits(ts_str)) {
-        if (iss >> count_str && is_all_digits(count_str)) {
-            count = std::stoi(count_str) + 1;
-        } else {
-            count = 2;
-        }
-    }
+    int count = increment_count(read_stats(raw_line).count);
 
     std::string new_line = py + " " + text + " " + std::to_string(now) + " " + std::to_string(count);
 
     (*lines)[idx] = new_line;
-    mark_dict_dirty(target_file);
+    queue_edit(target_file == DictTargetFile::CharFreq ? get_char_freq_file_path() : get_user_dict_file_path(), new_line);
     // No index rebuild needed: line content (ts/count) changed but the
     // leading pinyin character (the only thing the index keys on) is intact.
     // UserDict 无内存查找表（findSourceLineNumber 用二分），无需增量更新。
@@ -939,5 +920,25 @@ void update_timestamp_by_line(DictTargetFile target_file, int line_number) {
             it->second.timestamp = now;
             it->second.count = count;
         }
+    }
+}
+
+void apply_candidate_edit(const CandidateItem& item, bool remove) {
+    auto guard = lock_pinyin_data();
+    if (!is_dict_cache_ready()) return;
+    bool single = item.getPinyinParts().size() == 1;
+    int line = item.findSourceLineNumber();
+    if (remove) {
+        if (!single && line > 0) delete_user_dict_line(line);
+    } else if (line > 0) {
+        update_timestamp_by_line(single ? DictTargetFile::CharFreq : DictTargetFile::UserDict, line);
+    } else {
+        CandidateItem fresh = item;
+        if (!fresh.getTimestamp()) {
+            fresh.setTimestamp(time(nullptr));
+            fresh.setCount(1);
+        }
+        if (single) write_and_update_index(get_char_freq_file_path(), fresh, g_char_freq_lines, g_char_freq_index);
+        else write_and_update_index(get_user_dict_file_path(), fresh, g_user_dict_lines, g_user_dict_index);
     }
 }

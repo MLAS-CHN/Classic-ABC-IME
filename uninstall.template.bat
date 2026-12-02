@@ -17,6 +17,8 @@ set "SYSWOW64=%windir%\SysWOW64"
 echo === Uninstalling Classic ABC Input Method ===
 echo.
 
+powershell -NoProfile -ExecutionPolicy Bypass -File "%SRCDIR%dictionary-service.ps1" -Uninstall || exit /b 1
+
 REM --- 1. Remove from user input method list ---
 echo [1/5] Removing from user input methods...
 
@@ -61,14 +63,14 @@ if exist "%SYSWOW64%\abcime_test.ime" (
 
 echo.
 
-REM --- 5. Delete runtime files (data/res in ProgramData) ---
-echo [5/5] Deleting runtime files...
-
-if exist "%RUNTIMEDIR%" (
-  rmdir /s /q "%RUNTIMEDIR%" >nul 2>&1
-  echo   Deleted %RUNTIMEDIR%
+REM --- 5. Remove installed resources; keep learned dictionaries for reinstall. ---
+echo [5/5] Removing runtime resources...
+if exist "%RUNTIMEDIR%\res" rmdir /s /q "%RUNTIMEDIR%\res"
+if exist "%RUNTIMEDIR%\data\cache" rmdir /s /q "%RUNTIMEDIR%\data\cache"
+for %%F in (pinyin_map.txt emoji.txt) do (
+  if exist "%RUNTIMEDIR%\data\%%F" del /q "%RUNTIMEDIR%\data\%%F"
 )
-
+echo   Learned dictionaries retained in "%RUNTIMEDIR%\data"
 echo.
 
 REM --- Restart text input ---

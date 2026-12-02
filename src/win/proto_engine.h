@@ -22,6 +22,7 @@ bool IsLocked();
 void ToggleLock();
 bool FlushPending();  // flush buffer text + hide UI; returns true if flushed
 void SendTextFallback(const wchar_t* text, size_t len);  // SendInput fallback for IMM32
+bool QueryPending();
 void RebuildCandidates();  // recompute candidate list for current buffer (e.g. after dict load)
 
 const std::wstring& CompStr();
@@ -33,7 +34,8 @@ std::wstring GetCandidateText(size_t i);
 size_t GetCandidatePage();
 size_t GetTotalPages();
 size_t GetSelectedIndex();
-std::string PickCandidateByIndex(size_t idx);  // mouse click: commit that candidate
+void CommitCandidateByIndex(size_t idx);
+std::string PickCandidateByIndex(size_t idx);  // Return the selected text without committing it
 void SetPageSize(size_t size);  // settings changed: apply + rebuild
 bool IsChineseMode();
 bool IsDelMode();

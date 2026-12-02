@@ -1,20 +1,25 @@
 // proto_core.cpp - Thin coordinator: wires Engine + UI together.
 #include "proto_core.h"
 #include "proto_engine.h"
+#include "dictionary_client.h"
+#include "dictionary_pipe.h"
 #include "proto_ui.h"
 #include "../pinyin_file_io.h"
 #include "../util.h"
+#include <filesystem>
 
 static void on_dict_ready();
 
 bool ClassicABC::Initialize(HINSTANCE h) {
-    ClassicABC::Engine::Init();
     set_dict_ready_callback(&on_dict_ready);
+    ClassicABC::Engine::Init();
     return ClassicABC::UI::Init(h, 163, 26);
 }
 void ClassicABC::Shutdown() {
-    wait_dict_cache_ready();  // ensure background cache build has finished
-    wait_pending_persists();  // ensure background dict writes have finished
+    set_dict_ready_callback(nullptr);
+    if (!DictionaryService::waitForEdits())
+        write_log("Shutdown: pending service edits will finish in the background", LOG_INFO);
+    wait_pending_persists();
     ClassicABC::UI::Shutdown();
 }
 
@@ -113,15 +118,7 @@ bool        ClassicABC::IsDelMode()            { return ClassicABC::Engine::IsDe
 
 // 鼠标点击候选：提交该候选文本并刷新 UI（不改变高亮选中项）。
 void ClassicABC::PickCandidate(size_t idx) {
-    std::string u8 = ClassicABC::Engine::PickCandidateByIndex(idx);
-    if (!u8.empty()) {
-        int n = MultiByteToWideChar(CP_UTF8, 0, u8.c_str(), (int)u8.size(), nullptr, 0);
-        if (n > 0) {
-            std::wstring w((size_t)n, L'\0');
-            MultiByteToWideChar(CP_UTF8, 0, u8.c_str(), (int)u8.size(), &w[0], n);
-            ClassicABC::CommitText(w.c_str(), w.size());
-        }
-    }
+    ClassicABC::Engine::CommitCandidateByIndex(idx);
     ClassicABC::UI::Update();
     ClassicABC::UI::UpdateCand();
 }
@@ -132,6 +129,7 @@ void ClassicABC::GoNextPage()  { ClassicABC::Engine::GoNextPage();  ClassicABC::
 void ClassicABC::GoPrevPage()  { ClassicABC::Engine::GoPrevPage();  ClassicABC::UI::UpdateCand(); }
 void ClassicABC::RefreshCandidates() {
     ClassicABC::Engine::RebuildCandidates();
+    ClassicABC::UI::Update();
     ClassicABC::UI::UpdateCand();
 }
 
@@ -144,12 +142,21 @@ void ClassicABC::SetCaretScreenPos(int x, int y, bool valid) {
     ClassicABC::UI::SetCaretScreenPos(x, y, valid);
 }
 
-void ClassicABC::SetDataDir(const wchar_t* dir) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, dir, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return;
-    std::string s((size_t)(n - 1), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, dir, -1, &s[0], n, nullptr, nullptr);
-    set_pinyin_data_dir(s);
+bool ClassicABC::ConfigureDataDir(std::wstring& dir) {
+    DWORD size = GetEnvironmentVariableW(L"CLASSICABC_DATA_DIR", nullptr, 0);
+    if (size > 1) {
+        std::wstring selected(size, L'\0');
+        DWORD length = GetEnvironmentVariableW(L"CLASSICABC_DATA_DIR", selected.data(), size);
+        if (!length || length >= size) return false;
+        selected.resize(length);
+        dir = selected;
+        if (!std::filesystem::path(dir).is_absolute()) return false;
+    }
+    if (size <= 1) {
+        auto installed = DictionaryPipe::installedValue(L"DataDir");
+        if (!installed.empty()) dir = std::move(installed);
+    }
+    return set_pinyin_data_dir(std::filesystem::path(dir).u8string());
 }
 
 // --- Skin wrappers ---

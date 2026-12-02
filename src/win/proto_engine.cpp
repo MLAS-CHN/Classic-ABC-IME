@@ -1,5 +1,6 @@
 // proto_engine.cpp - Pinyin engine adapter for Windows TSF.
 #include "proto_engine.h"
+#include "dictionary_client.h"
 #include "proto_core.h"
 
 // Pinyin engine core
@@ -25,6 +26,8 @@ static long long now_ms() {
 static const size_t kNoSel = (size_t)-1;  // 无高亮：只有按过上下键后才激活
 
 struct State {
+    bool   queryPending = false;
+    bool   sharedDictionary = false;
     bool   active = false;  // engine activation state
     bool   chinese = true;
     bool   locked = false;  // gaming lock mode (Shift-proof English)
@@ -186,7 +189,22 @@ static void rebuild() {
     if (g.buf.empty()) { g.pages.clear(); g.page = 0; g_comp.clear(); return; }
     if (g.page >= g.pages.size() && !g.pages.empty()) g.page = g.pages.size() - 1;
     if (g.pages.empty()) g.page = 0;
-    std::string d = buildComposingDisplayText(g.buf, g.cur, g.page, (size_t)get_page_size(), &g.pages);
+    std::string d;
+    g.queryPending = false;
+    if (g.sharedDictionary) {
+        auto result = DictionaryService::query(g.buf, g.cur, g.page, get_page_size(), d, g.pages);
+        if (result == DictionaryService::QueryResult::Busy) {
+            g.queryPending = true;
+            g.pages.clear();
+            d = g.buf;
+            d.insert(g.cur, "|");
+        } else if (result == DictionaryService::QueryResult::Unavailable) {
+            g.sharedDictionary = false;
+            init_pinyin_data_async();
+        }
+    }
+    if (!g.sharedDictionary)
+        d = buildComposingDisplayText(g.buf, g.cur, g.page, get_page_size(), &g.pages);
     if (g.page >= g.pages.size() && !g.pages.empty()) g.page = g.pages.size() - 1;
     size_t count = (g.page < g.pages.size()) ? g.pages[g.page].size() : 0;
     if (g.sel != kNoSel && g.sel >= count) g.sel = kNoSel;
@@ -211,49 +229,25 @@ static void consume_buf(std::vector<std::string> parts, std::string& buf) {
 }
 
 // ---- persist weight ----
-static void persist(const CandidateItem& ci) {
-    if (!is_dict_cache_ready()) return;  // background build in progress
-    bool single = ci.getPinyinParts().size() == 1;
-    DictTargetFile tf = single ? DictTargetFile::CharFreq : DictTargetFile::UserDict;
-    int ln = ci.findSourceLineNumber();
-    if (ln > 0) {
-        write_log("persist: update " + std::string(single ? "char_freq" : "user_dict") + " line=" + std::to_string(ln) +
-                  " text=[" + ci.getText() + "] pinyin=[" + join_csv(ci.getPinyinParts()) + "]",
-                  LOG_DEBUG);
-        update_timestamp_by_line(tf, ln);
-        return;
+static void recordEdit(const CandidateItem& item, bool remove = false) {
+    if (g.sharedDictionary) {
+        if (!DictionaryService::enqueueEdit(item, remove))
+            write_log("Dictionary service edit could not be queued", LOG_INFO);
+    } else {
+        apply_candidate_edit(item, remove);
     }
-    write_log("persist: insert new " + std::string(single ? "char_freq" : "user_dict") +
-              " text=[" + ci.getText() + "] pinyin=[" + join_csv(ci.getPinyinParts()) + "]",
-              LOG_DEBUG);
-    CandidateItem new_ci = ci;
-    if (new_ci.getTimestamp() == 0) {
-        new_ci.setTimestamp((long long)time(nullptr));
-        new_ci.setCount(1);
-    }
-    if (single)
-        write_and_update_index(get_char_freq_file_path(), new_ci, g_char_freq_lines, g_char_freq_index);
-    else
-        write_and_update_index(get_user_dict_file_path(), new_ci, g_user_dict_lines, g_user_dict_index);
 }
 
 // ---- select candidate ----
-static std::string pick(size_t pi, size_t ci) {    if (g.pages.empty() || pi >= g.pages.size()) return {};
+static std::string pick(size_t pi, size_t ci, bool commit = false) {
+    if (pi >= g.pages.size()) return {};
     const auto& pg = g.pages[pi];
     if (ci >= pg.size()) return {};
     CandidateItem sel = pg[ci];
 
-    write_log("pick: page=" + std::to_string(pi) + " idx=" + std::to_string(ci) +
-              " text=[" + sel.getText() + "] pinyin=[" + join_csv(sel.getPinyinParts()) +
-              "] ts=" + std::to_string(sel.getTimestamp()) +
-              " count=" + std::to_string(sel.getCount()) +
-              " src_line=" + std::to_string(sel.findSourceLineNumber()),
-              LOG_DEBUG);
-
     if (g.delmode) {
-        if (sel.getPinyinParts().size() > 1 && is_dict_cache_ready()) {
-            int ln = sel.findSourceLineNumber();
-            if (ln > 0) delete_user_dict_line(ln);
+        if (sel.getPinyinParts().size() > 1 && (g.sharedDictionary || is_dict_cache_ready())) {
+            recordEdit(sel, true);
             consume_buf(sel.getPinyinParts(), g.buf);
             g.delmode = false;
             if (g.cur > g.buf.size()) g.cur = g.buf.size();
@@ -264,7 +258,7 @@ static std::string pick(size_t pi, size_t ci) {    if (g.pages.empty() || pi >= 
     }
 
     std::string ret = sel.getText();
-    persist(sel);
+    recordEdit(sel);
     consume_buf(sel.getPinyinParts(), g.buf);
 
     if (g.buf.empty()) {
@@ -272,22 +266,16 @@ static std::string pick(size_t pi, size_t ci) {    if (g.pages.empty() || pi >= 
         if (g.contmode) {
             g.cont.push_back(sel);
             auto m = CandidateItem::mergeCandidateItems(g.cont);
-            if (!m.getText().empty() && !m.getPinyinParts().empty() && is_dict_cache_ready()) {
-                int ln = m.findSourceLineNumber();
-                write_log("pick: contmode merge text=[" + m.getText() + "] pinyin=[" +
-                              join_csv(m.getPinyinParts()) + "] found_line=" + std::to_string(ln),
-                          LOG_DEBUG);
-                if (ln > 0)
-                    update_timestamp_by_line(DictTargetFile::UserDict, ln);
-                else
-                    write_and_update_index(get_user_dict_file_path(), m, g_user_dict_lines, g_user_dict_index);
-            }
+            if (!m.getText().empty() && !m.getPinyinParts().empty()) recordEdit(m);
             g.cont.clear(); g.contmode = false;
         }
         g_comp.clear();
     } else {
         g.cur = g.buf.size(); g.page = 0; g.sel = kNoSel;
         g.cont.push_back(sel); g.contmode = true;
+    }
+    if (commit) send_u8(ret);
+    if (!g.buf.empty()) {
         rebuild();
     }
     return ret;
@@ -296,7 +284,9 @@ static std::string pick(size_t pi, size_t ci) {    if (g.pages.empty() || pi >= 
 // ========== public API ==========
 static void refresh_user_dict_baseline();
 void ClassicABC::Engine::Init() {
-    init_pinyin_data_async();
+    // Windows can initialize another text service/context in a background host.
+    // Only an input-focus transition owns a dictionary load.
+    if (g.active) return;
     refresh_user_dict_baseline();
     g = State{};
     g.chinese = true;
@@ -342,18 +332,20 @@ static void refresh_user_dict_baseline() {
 }
 
 void ClassicABC::Engine::SetActive(bool a) {
+    if (a == g.active) return;
     g.active = a;
     if (a) {
-        // 重新聚焦：全后台重载词库（load + mmap），主线程不卡，完成后自动刷新候选。
-        // 失焦已释放全部内存，此处必须重载（无需判断文件是否变化）。
-        init_pinyin_data_async();
+        g.sharedDictionary = DictionaryService::connect();
+        if (!g.sharedDictionary) init_pinyin_data_async();
         // Sync CapsLock baseline from the OS (reliable outside keydown events).
         g_capslock_was_on = (GetKeyState(VK_CAPITAL) & 0x0001) != 0;
         g.chinese = !g_capslock_was_on;
     } else {
         // 窗口失焦：flush + 释放词库内存全部在后台线程执行，UI 不卡。
         // 若期间重新聚焦，释放线程检测到代次变化自动放弃。
-        release_dict_memory_async();
+        DictionaryService::disconnect();
+        if (!g.sharedDictionary) release_dict_memory_async();
+        g_shift_pending = false;
         refresh_user_dict_baseline();
         g_capslock_was_on = false;
         bool wasChinese = g.chinese;
@@ -365,13 +357,15 @@ void ClassicABC::Engine::SetActive(bool a) {
 }
 bool ClassicABC::Engine::IsActive() { return g.active; }
 
+bool ClassicABC::Engine::QueryPending() { return g.active && !g.buf.empty() && g.queryPending; }
+
 void ClassicABC::Engine::RebuildCandidates() {
     if (g.buf.empty()) return;
     rebuild();
 }
 
 void ClassicABC::Engine::ReloadDict() {
-    if (user_dict_changed_since_load()) {
+    if (g.active && !g.sharedDictionary && user_dict_changed_since_load()) {
         init_pinyin_data_async();
         write_log("Engine: ReloadDict reloaded (file changed)", LOG_DEBUG);
     }
@@ -524,11 +518,11 @@ static bool handleCandidateSelect(UINT vk) {
     if (g.pages.empty()) return false;
     if (vk == VK_SPACE) {
         size_t idx = (g.sel == kNoSel) ? 0 : g.sel;
-        send_u8(pick(g.page, idx)); return true;
+        pick(g.page, idx, true); return true;
     }
     if (vk >= '0' && vk <= '9') {
         size_t idx = vk == '0' ? 9 : (size_t)(vk - '1');
-        send_u8(pick(g.page, idx)); return true;
+        pick(g.page, idx, true); return true;
     }
     return false;
 }
@@ -604,7 +598,8 @@ bool ClassicABC::Engine::ProcessKey(UINT vk) {
 
     // Shift press tracking for tap detection
     if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT) {
-        g_shift_pending = true;
+        g_shift_pending = ((GetKeyState(VK_CONTROL) | GetKeyState(VK_MENU) |
+                            GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) == 0;
         return false;  // not eaten, let system see Shift
     }
 
@@ -751,6 +746,8 @@ size_t ClassicABC::Engine::GetSelectedIndex() {
 }
 
 // 鼠标点击候选：直接输出该候选（不改变高亮选中项）。
+void ClassicABC::Engine::CommitCandidateByIndex(size_t idx) { pick(g.page, idx, true); }
+
 std::string ClassicABC::Engine::PickCandidateByIndex(size_t idx) {
     if (g.pages.empty() || g.page >= g.pages.size()) return {};
     if (idx >= g.pages[g.page].size()) return {};

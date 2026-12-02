@@ -36,16 +36,19 @@ void TSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
   }
 
   UINT vKey = static_cast<UINT>(wParam);
+  if (!ClassicABC::IsActive()) _ActivateIfThreadFocused();
   bool claimed = ClassicABC::TestKeyDown(vKey);
   *pfEaten = claimed ? TRUE : FALSE;
   write_log("TSF: _ProcessKeyEvent vk=" + vk_name(vKey) + " claimed=" + (claimed ? "YES" : "no"), LOG_DEBUG);
 }
 
 STDAPI TSF::OnSetFocus(BOOL fForeground) {
-  if (_engineReady)
-    ClassicABC::SetFocused(fForeground != FALSE);
-  if (!fForeground)
+  if (fForeground) {
+    _ActivateIfThreadFocused();
+  } else if (_engineReady) {
+    ClassicABC::SetFocused(false);
     _AbortComposition();
+  }
   return S_OK;
 }
 

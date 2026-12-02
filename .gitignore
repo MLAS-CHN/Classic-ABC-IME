@@ -34,3 +34,10 @@ Thumbs.db
 
 # Runtime cache (generated, machine-specific)
 data/cache/
+data/*.txt.lock
+data/*.txt.merge.tmp
+data/*.txt.merge.tmp.sort-*
+
+# Python
+__pycache__/
+*.pyc

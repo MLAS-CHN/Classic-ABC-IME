@@ -168,15 +168,13 @@ void TSF::_InitEngine() {
   }
 
   std::wstring dataPath = _dllDir + L"\\data";
-  if (GetFileAttributesW((dataPath + L"\\pinyin_map.txt").c_str()) == INVALID_FILE_ATTRIBUTES) {
-    MessageBoxW(NULL, (L"找不到词库文件！\n请将 data 目录放在 DLL 同级目录或 %ProgramData%\\ClassicABC\\data 下。\n\nDLL 目录: " + _dllDir).c_str(),
+  if (!ClassicABC::ConfigureDataDir(dataPath)) {
+    MessageBoxW(NULL, (L"无法读取拼音映射、单字词频或用户词库。\n词库目录: " + dataPath).c_str(),
                 L"经典ABC - 错误", MB_OK | MB_ICONERROR);
     return;
   }
 
-  ClassicABC::SetDataDir(dataPath.c_str());
   ClassicABC::Initialize(g_hInst);
-  ClassicABC::SetActive(true);
   write_log("TSF: ClassicABC initialized", LOG_INFO);
 
   if (ClassicABC::LoadBuiltinSkin(ClassicABC::BuiltinSkinId::Candidate, _skin))
@@ -201,13 +199,14 @@ void TSF::_InitEngine() {
   ClassicABC::SetNavIcon(2, (_dllDir + L"\\res\\next_page.png").c_str());
   ClassicABC::SetNavIcon(3, (_dllDir + L"\\res\\prev_page.png").c_str());
 
-  ITfDocumentMgr* pdm = nullptr;
-  if (SUCCEEDED(_pThreadMgr->GetFocus(&pdm)) && pdm) {
-    ClassicABC::SetFocused(true);
-    pdm->Release();
-  }
-
   _engineReady = true;
+  _ActivateIfThreadFocused();
+}
+
+void TSF::_ActivateIfThreadFocused() {
+  BOOL focused = FALSE;
+  if (_engineReady && SUCCEEDED(_pThreadMgr->IsThreadFocus(&focused)) && focused)
+    ClassicABC::SetFocused(true);
 }
 
 void TSF::_ShutdownEngine() {

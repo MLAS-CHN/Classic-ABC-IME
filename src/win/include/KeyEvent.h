@@ -10,7 +10,11 @@ struct KeyInfo {
   UINT prevKeyState : 1;
   UINT isKeyUp : 1;
 
-  KeyInfo(LPARAM lparam) { memcpy(this, &lparam, sizeof(lparam)); }
+  KeyInfo(LPARAM lparam) {
+    const UINT32 bits = static_cast<UINT32>(lparam);
+    static_assert(sizeof(KeyInfo) == sizeof(bits));
+    memcpy(this, &bits, sizeof(bits));
+  }
 
   operator UINT32() { UINT32 v; memcpy(&v, this, sizeof(v)); return v; }
 };

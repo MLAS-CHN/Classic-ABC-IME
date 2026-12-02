@@ -58,7 +58,7 @@ void GoNextPage();
 void GoPrevPage();
 
 // Data dir
-void SetDataDir(const wchar_t* dir);
+bool ConfigureDataDir(std::wstring& dir);
 
 // Skin
 bool LoadBuiltinSkin(BuiltinSkinId skin_id, NinePatchSkin& skin);

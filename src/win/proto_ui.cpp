@@ -1,7 +1,9 @@
 // proto_ui.cpp - Candidate window UI implementation.
 #include "proto_ui.h"
+#include "proto_engine.h"
 #include "proto_core.h"
 #include "../settings.h"
+#include "../pinyin_file_io.h"
 #include "../util.h"
 #include <gdiplus.h>
 #include <cstring>
@@ -9,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <atomic>
 #include <vector>
 #pragma comment(lib, "gdiplus.lib")
 // 启用 ComCtl32 v6 视觉样式：标准控件（EDIT/BUTTON/CHECKBOX）使用现代主题外观
@@ -176,6 +179,7 @@ static const int kNavBtnSize = 13;
 // --- test ---
 static const wchar_t kCandClass[] = L"ProtoCandListWnd";
 static HWND  g_candWnd;
+static std::atomic<HWND> g_dictNotifyWnd{nullptr};
 static bool  g_candClassRegistered;
 static ATOM  g_candAtom = 0;
 static int   g_candW = 120, g_candH = 200;
@@ -414,26 +418,21 @@ static HWND create_popup_band_aware(DWORD exStyle, ATOM atom, LPCWSTR clsName,
     PfnGetWindowBand pGetBand = resolve_get_window_band();
 
     HWND fg = GetForegroundWindow();
-    DWORD band = 0, fgPid = 0;
-    if (fg) {
-        GetWindowThreadProcessId(fg, &fgPid);
-        if (pGetBand) pGetBand(fg, &band);
-    }
-    // owner：仅同进程前台窗口（owned 窗口强制显示在 owner 之上；
-    // 跨进程 owner 在 AppContainer 宿主下不可靠，不设）。
-    HWND owner = (fg && fgPid == GetCurrentProcessId()) ? fg : nullptr;
+    DWORD band = 0;
+    if (fg && pGetBand) pGetBand(fg, &band);
+    // These popups are reused across top-level documents. An owner captured
+    // here would tie their Z-order to the first window in a multi-window app.
 
     if (pCreate && atom != 0 && band > 1) {
         SetLastError(0);
         HWND hwnd = pCreate(exStyle, atom, L"", WS_POPUP, x, y, w, h,
-                            owner, nullptr, g_inst, nullptr, band);
+                            nullptr, nullptr, g_inst, nullptr, band);
         if (hwnd) {
             DWORD actual = 0;
             if (pGetBand) pGetBand(hwnd, &actual);
             write_log(std::string("UI: create ") + tag + " in band=" + std::to_string(band) +
                           " OK actual=" + std::to_string(actual) +
-                          " cloaked=" + std::to_string(window_cloaked(hwnd)) +
-                          " owner=" + std::to_string((uintptr_t)owner),
+                          " cloaked=" + std::to_string(window_cloaked(hwnd)),
                       LOG_INFO);
             return hwnd;
         }
@@ -442,7 +441,7 @@ static HWND create_popup_band_aware(DWORD exStyle, ATOM atom, LPCWSTR clsName,
                   LOG_INFO);
     }
     HWND hwnd = CreateWindowExW(exStyle, clsName, L"", WS_POPUP, x, y, w, h,
-                                owner, nullptr, g_inst, nullptr);
+                                nullptr, nullptr, g_inst, nullptr);
     write_log(std::string("UI: create ") + tag + " fallback(no band) hwnd=" +
                   std::to_string((uintptr_t)hwnd) + " fgband=" + std::to_string(band) +
                   " cloaked=" + std::to_string(hwnd ? window_cloaked(hwnd) : -1),
@@ -521,6 +520,11 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
 
         SelectObject(dc, old); EndPaint(hwnd, &ps); return 0;
     }
+    if (msg == WM_TIMER && w == 1) {
+        KillTimer(hwnd, 1);
+        if (ClassicABC::Engine::QueryPending()) ClassicABC::RefreshCandidates();
+        return 0;
+    }
     if (msg == WM_USER + 5) {
         // Dictionary cache finished building on the background thread.
         ClassicABC::RefreshCandidates();
@@ -567,6 +571,7 @@ bool ClassicABC::UI::Init(HINSTANCE hInst, int width, int height) {
 }
 
 void ClassicABC::UI::Shutdown() {
+    g_dictNotifyWnd = nullptr;
     if (g_wnd) { DestroyWindow(g_wnd); g_wnd = nullptr; }
     if (g_candWnd) { DestroyWindow(g_candWnd); g_candWnd = nullptr; }
     if (g_settingsWnd) { DestroyWindow(g_settingsWnd); g_settingsWnd = nullptr; }
@@ -592,7 +597,7 @@ void ClassicABC::UI::Shutdown() {
 }
 
 void ClassicABC::UI::Show(bool visible) {
-    if (g_wnd) ShowWindow(g_wnd, visible ? SW_SHOW : SW_HIDE);
+    if (g_wnd) ShowWindow(g_wnd, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
 }
 
 void ClassicABC::UI::Update() {
@@ -619,15 +624,20 @@ void ClassicABC::UI::Update() {
         }
         g_wnd = create_popup_band_aware(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                                         g_wndAtom, kWndClass, 0, 0, g_cw, g_ch, "pinyin");
+        g_dictNotifyWnd = g_wnd;
+        // The loader may have finished between the first key and window creation.
+        if (g_wnd && is_dict_cache_ready() && ClassicABC::GetCandidateCount() == 0)
+            PostMessageW(g_wnd, WM_USER + 5, 0, 0);
     }
 
+    if (g_wnd && ClassicABC::Engine::QueryPending()) SetTimer(g_wnd, 1, 200, nullptr);
     POINT cp = caret_pos(); int x = cp.x, y = cp.y + g_fh + 4;
     RECT wa = monitor_work_area(cp);
     int sw = wa.right - wa.left, sh = wa.bottom - wa.top;
     if (x + g_cw > wa.right) x = wa.right - g_cw; if (y + g_ch > wa.bottom) y = cp.y - g_ch - 4;
     if (x < wa.left) x = wa.left; if (y < wa.top) y = wa.top;
     SetLastError(0);
-    BOOL ok = SetWindowPos(g_wnd, HWND_TOPMOST, x, y, g_cw, g_ch, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    BOOL ok = SetWindowPos(g_wnd, HWND_TOPMOST, x, y, g_cw, g_ch, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
     DWORD err = GetLastError();
     char stylebuf[16]; sprintf_s(stylebuf, "%08X", (unsigned)GetWindowLongW(g_wnd, GWL_STYLE));
     write_log("UI: Update pinyin pos=(" + std::to_string(x) + "," + std::to_string(y) + ") swp=" +
@@ -753,8 +763,7 @@ static LRESULT CALLBACK candWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
 }
 
 HWND ClassicABC::UI::GetCandidateWindow() {
-    // Prefer the candidate list window; fall back to the pinyin bar window.
-    return g_candWnd ? g_candWnd : g_wnd;
+    return g_dictNotifyWnd.load();
 }
 
 void ClassicABC::UI::ShowCand(bool visible) {
@@ -842,7 +851,7 @@ void ClassicABC::UI::UpdateCand() {
         if (pinyinY < wa.top) pinyinY = wa.top;
         RECT pr; GetWindowRect(g_wnd, &pr);
         SetWindowPos(g_wnd, HWND_TOPMOST, pr.left, pinyinY, 0, 0,
-                     SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                     SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSIZE | SWP_SHOWWINDOW);
     }
 
     if (x < wa.left) x = wa.left; if (y < wa.top) y = wa.top;
@@ -850,7 +859,7 @@ void ClassicABC::UI::UpdateCand() {
     if (y + h > wa.bottom) y = wa.bottom - h;
     SetLastError(0);
     BOOL okc = SetWindowPos(g_candWnd, HWND_TOPMOST, x, y, g_candW, h,
-                            SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
     DWORD errc = GetLastError();
     char stylebuf[16]; sprintf_s(stylebuf, "%08X", (unsigned)GetWindowLongW(g_candWnd, GWL_STYLE));
     write_log("UI: UpdateCand pos=(" + std::to_string(x) + "," + std::to_string(y) + ") size=" +

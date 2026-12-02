@@ -285,6 +285,7 @@ std::vector<std::vector<CandidateItem>> getAllCandidateElements(
     const std::vector<std::vector<std::string>>& split_options,
     size_t candidate_page_size,
     const std::string& pinyin_buffer) {
+    auto dictionary = lock_pinyin_data();
     SplitContext context = build_split_context(split_options);
 
     std::vector<CandidateItem> smart_phrase_candidates =
@@ -442,6 +443,13 @@ std::string buildComposingDisplayText(const std::string& pinyin_buffer,
                                       size_t candidate_page_size,
                                       std::vector<std::vector<CandidateItem>>* out_paged_candidates) {
     if (pinyin_buffer.empty()) return "";
+    auto dictionary = lock_pinyin_data();
+    if (!is_dict_cache_ready()) {
+        if (out_paged_candidates) out_paged_candidates->clear();
+        auto display = pinyin_buffer;
+        display.insert(std::min(virtual_cursor, display.size()), "|");
+        return display;
+    }
     
     // 1. 获取拆分方案（含原始激进方案下标）
     SplitResult split = splitConservativePinyinEx(pinyin_buffer);

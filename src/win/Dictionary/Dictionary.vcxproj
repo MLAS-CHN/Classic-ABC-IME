@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="14.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|Win32">
+      <Configuration>Debug</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32">
+      <Configuration>Release</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals"><ProjectGuid>{7C311398-5995-4680-8412-9B34C7586994}</ProjectGuid></PropertyGroup>
+  <Import Project="..\..\..\abcime.props" />
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>$(PLATFORM_TOOLSET)</PlatformToolset>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <LinkIncremental>false</LinkIncremental>
+    <OutDir>$(SolutionDir)output\</OutDir>
+    <IntDir>$(SolutionDir)msbuild\$(Configuration)\$(Platform)\Dictionary\</IntDir>
+    <TargetName>ClassicABCDict$(Platform)</TargetName>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile><LanguageStandard>stdcpp17</LanguageStandard><RuntimeLibrary>MultiThreaded</RuntimeLibrary><Optimization Condition="'$(Configuration)'=='Release'">MaxSpeed</Optimization></ClCompile>
+    <Link><SubSystem>Console</SubSystem></Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="..\dictionary_server.cpp" />
+    <ClCompile Include="..\dictionary_pipe.cpp" />
+    <ClCompile Include="..\..\candidate_item.cpp" />
+    <ClCompile Include="..\..\pinyin_composition.cpp" />
+    <ClCompile Include="..\..\pinyin_data.cpp" />
+    <ClCompile Include="..\..\pinyin_file_io.cpp" />
+    <ClCompile Include="..\..\pinyin_matcher.cpp" />
+    <ClCompile Include="..\..\pinyin_split.cpp" />
+    <ClCompile Include="..\..\pinyin_virtual_cursor.cpp" />
+    <ClCompile Include="..\..\word_matcher.cpp" />
+    <ClCompile Include="..\..\settings.cpp" />
+    <ClCompile Include="..\..\util.cpp" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

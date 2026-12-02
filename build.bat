@@ -21,6 +21,8 @@ if %errorlevel% neq 0 goto :error
 
 if not exist "%OUTPUTDIR%" mkdir "%OUTPUTDIR%"
 
+copy /y "%~dp0dictionary-service.ps1" "%OUTPUTDIR%\dictionary-service.ps1" >nul || exit /b 1
+
 copy /y "%INSTALL_TEMPLATE%" "%OUTPUTDIR%\install.bat" >nul
 if %errorlevel% neq 0 goto :error
 

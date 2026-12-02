@@ -105,6 +105,7 @@ class TSF : public ITfTextInputProcessorEx,
   LONG _cRef;
 
   void _InitEngine();
+  void _ActivateIfThreadFocused();
   void _ShutdownEngine();
   std::wstring _dllDir;
   bool _engineReady = false;

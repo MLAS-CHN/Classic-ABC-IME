@@ -38,6 +38,7 @@ BOOL WINAPI ImeConfigure(HKL hKL, HWND hWnd, DWORD dwMode, LPVOID lpData) {
 }
 
 BOOL WINAPI ImeDestroy(UINT uForce) {
+  IME::Cleanup();
   return TRUE;
 }
 
@@ -60,10 +61,11 @@ BOOL WINAPI ImeSelect(HIMC hIMC, BOOL fSelect) {
   if (g_is_winlogon)
     return TRUE;
 
-  std::shared_ptr<IME> p = IME::GetInstance(hIMC);
+  std::shared_ptr<IME> p = IME::GetInstance(hIMC, fSelect != FALSE);
   if (!p)
-    return FALSE;
+    return !fSelect;
   LRESULT lr = p->OnIMESelect(fSelect);
+  if (!fSelect) IME::ForgetInstance(hIMC);
   if (lr != 0)
     return FALSE;
 
@@ -77,10 +79,12 @@ BOOL WINAPI ImeSetActiveContext(HIMC hIMC, BOOL fFocus) {
   if (hIMC) {
     std::shared_ptr<IME> p = IME::GetInstance(hIMC);
     if (!p)
-      return FALSE;
+      return TRUE;
     LRESULT lr = p->OnIMEFocus(fFocus);
     if (lr != 0)
       return FALSE;
+  } else if (!fFocus && ClassicABC::IsActive()) {
+    ClassicABC::SetFocused(false);
   }
 
   return TRUE;

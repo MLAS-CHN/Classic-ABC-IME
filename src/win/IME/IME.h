@@ -40,7 +40,8 @@ class IME {
   static LPCWSTR GetUIClassName();
   static LRESULT WINAPI UIWndProc(HWND hWnd, UINT uMsg, WPARAM wp, LPARAM lp);
   static BOOL IsIMEMessage(UINT uMsg);
-  static std::shared_ptr<IME> GetInstance(HIMC hIMC);
+  static std::shared_ptr<IME> GetInstance(HIMC hIMC, bool create = false);
+  static void ForgetInstance(HIMC hIMC);
   static void Cleanup();
 
   IME(HIMC hIMC);

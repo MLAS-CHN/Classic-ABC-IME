@@ -24,9 +24,16 @@ if not exist "%RUNTIMEDIR%" mkdir "%RUNTIMEDIR%"
 if not exist "%RUNTIMEDIR%\data" mkdir "%RUNTIMEDIR%\data"
 if not exist "%RUNTIMEDIR%\res" mkdir "%RUNTIMEDIR%\res"
 
-if exist "%SRCDIR%data" (
-  xcopy /y /e "%SRCDIR%data\*" "%RUNTIMEDIR%\data\" >nul 2>&1
-  echo   Copied data directory
+REM Refresh shipped mappings. Seed each learned dictionary only on first install.
+for %%F in (pinyin_map.txt emoji.txt) do (
+  if exist "%SRCDIR%data\%%F" (
+    copy /y "%SRCDIR%data\%%F" "%RUNTIMEDIR%\data\%%F" >nul || exit /b 1
+  )
+)
+for %%F in (user_dict.txt char_freq.txt) do (
+  if not exist "%RUNTIMEDIR%\data\%%F" (
+    copy /b "%SRCDIR%data\%%F" "%RUNTIMEDIR%\data\%%F" >nul || exit /b 1
+  )
 )
 if exist "%SRCDIR%res" (
   xcopy /y /e "%SRCDIR%res\*" "%RUNTIMEDIR%\res\" >nul 2>&1
@@ -34,6 +41,8 @@ if exist "%SRCDIR%res" (
 )
 
 echo.
+
+powershell -NoProfile -ExecutionPolicy Bypass -File "%SRCDIR%dictionary-service.ps1" || exit /b 1
 
 REM --- 1. Register TSF (Text Services Framework) ---
 echo [1/5] Registering TSF DLLs...

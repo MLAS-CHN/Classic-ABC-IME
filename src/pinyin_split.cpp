@@ -5,6 +5,7 @@
  */
 #include "pinyin_split.h"
 #include "pinyin_data.h"
+#include "pinyin_file_io.h"
 #include "pinyin_matcher.h"
 #include "util.h"
 #include <algorithm>
@@ -371,6 +372,7 @@ std::vector<std::string> mergeConservativePinyin(const std::string& input) {
  * 总拆分导出函数
  */
 SplitResult splitConservativePinyinEx(const std::string& input) {
+    auto dictionary = lock_pinyin_data();
     SplitResult empty;
     if (input.empty()) return empty;
     
